@@ -31,20 +31,11 @@ OUTPUT_FILE = "garmin_summary.json"
 
 
 def init_garmin() -> Garmin:
-    if TOKEN_DIR.exists():
-        try:
-            client = Garmin(is_cn=IS_CN)
-            client.login(str(TOKEN_DIR))
-            return client
-        except Exception:
-            print("本地 Token 已失效，尝试重新登录...")
-
     if not GARMIN_EMAIL or not GARMIN_PASSWORD:
         raise ValueError("请先设置环境变量 GARMIN_EMAIL 和 GARMIN_PASSWORD")
 
     client = Garmin(GARMIN_EMAIL, GARMIN_PASSWORD, is_cn=IS_CN)
-    client.login()
-    client.garth.dump(str(TOKEN_DIR))
+    client.login(str(TOKEN_DIR))
     return client
 
 
