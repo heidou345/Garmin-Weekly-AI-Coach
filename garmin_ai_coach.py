@@ -2,6 +2,7 @@ import os
 import json
 import smtplib
 import requests
+import markdown
 from datetime import date, timedelta
 from email.mime.text import MIMEText
 from email.header import Header
@@ -21,7 +22,7 @@ SMTP_HOST = os.getenv("SMTP_HOST", "smtp.qq.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
 SMTP_USER = os.getenv("SMTP_USER")              # 发件邮箱
 SMTP_PASS = os.getenv("SMTP_PASS")              # 邮箱授权码（非登录密码）
-EMAIL_TO = os.getenv("EMAIL_TO", SMTP_USER)     # 收件邮箱，默认发给自己
+EMAIL_TO = os.getenv("EMAIL_TO") or SMTP_USER    # 收件邮箱，默认发给自己
 
 IS_CN = True
 DAYS_TO_FETCH = 7
@@ -102,14 +103,21 @@ def analyze_with_gemini(data: dict) -> str:
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = f"""
-你是一名专业的耐力跑与体能训练教练。以下是运动员最近 {DAYS_TO_FETCH} 天的佳明（Garmin）运动与恢复数据（JSON）：
+你是一名专精“耐力跑 + 力量增肌（并发训练）”的体能教练。
 
+### 运动员画像
+- **体格与水平**：身高 172cm、体重 57kg，具备半马 1:37 完赛能力。
+- **跑步习惯**：以 10km 跑、下午长距离有氧跑、短间歇速度课为主。
+- **力量习惯**：采用三分化增肌训练（覆盖背、胸、二头、后束、俯卧撑与核心），常在午间紧凑时间段完成训练。
+
+### 最近 {DAYS_TO_FETCH} 天佳明数据（JSON）
 {json.dumps(data, ensure_ascii=False, indent=2)}
 
-请用 Markdown 格式输出一份简洁、可执行的中文周报，包含：
-1. **本周训练负荷总结**：总跑量/运动时长、有氧与无氧刺激分布、配速与心率匹配度。
-2. **身体恢复状态评估**：结合静息心率、HRV、睡眠和身体电量，判断是否存在疲劳累积。
-3. **下周前 3 天训练与恢复建议**：给出具体的强度安排与注意事项。
+请用 Markdown 输出一份结构清晰、直接可执行的中文周报，包含以下 4 个部分：
+1. **本周核心数据看板**：用一张简洁的 Markdown 表格汇总总跑量、跑步次数、力量次数、平均静息心率、平均睡眠时长和 HRV 趋势。
+2. **跑步与力量负荷评估**：分析有氧/无氧刺激分布、配速与心率匹配度；评估跑步强度与三分化力量之间是否存在疲劳叠加或干扰效应。
+3. **身体恢复与补给预警**：结合静息心率、HRV、睡眠和身体电量，判断是否存在疲劳累积或能量补给不足（尤其注意午间训练衔接正餐与下午跑步的恢复窗口）。
+4. **下周前 3 天排课建议**：给出具体的“跑步课表 + 三分化力量”错峰搭配建议（如间歇日与大肌群力量如何错开）及 1-2 条最关键的执行提醒。
 """
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
@@ -136,8 +144,92 @@ def send_wechat(title: str, content: str):
 
 
 def send_email(subject: str, content: str):
-    """通过 SMTP 推送到邮箱（QQ 邮箱 / 163 邮箱均适用）"""
-    msg = MIMEText(content, "plain", "utf-8")
+    """将 Markdown 报告渲染为带排版的 HTML 邮件并通过 SMTP 发送"""
+    body_html = markdown.markdown(
+        content,
+        extensions=["tables", "fenced_code", "nl2br"],
+    )
+
+    html_template = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8">
+      <style>
+        body {{
+          margin: 0; padding: 20px 12px;
+          background-color: #f1f5f9;
+          font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+          color: #1e293b; line-height: 1.7; font-size: 15px;
+        }}
+        .card {{
+          max-width: 680px; margin: 0 auto;
+          background: #ffffff; border-radius: 12px;
+          overflow: hidden; box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+        }}
+        .header {{
+          background: linear-gradient(135deg, #0f172a, #1d4ed8);
+          color: #ffffff; padding: 24px 28px;
+        }}
+        .header h1 {{
+          margin: 0; font-size: 20px; font-weight: 600; letter-spacing: 0.5px;
+        }}
+        .header p {{
+          margin: 6px 0 0; font-size: 13px; color: #cbd5e1;
+        }}
+        .content {{
+          padding: 24px 28px;
+        }}
+        .content h2, .content h3 {{
+          color: #0f172a; border-left: 4px solid #2563eb;
+          padding-left: 10px; margin-top: 24px; margin-bottom: 12px;
+        }}
+        .content table {{
+          width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;
+        }}
+        .content th {{
+          background-color: #f8fafc; color: #334155; font-weight: 600;
+          text-align: left; padding: 10px 12px; border: 1px solid #e2e8f0;
+        }}
+        .content td {{
+          padding: 10px 12px; border: 1px solid #e2e8f0;
+        }}
+        .content ul, .content ol {{
+          padding-left: 20px; margin: 8px 0 16px;
+        }}
+        .content li {{
+          margin-bottom: 6px;
+        }}
+        .content blockquote {{
+          margin: 16px 0; padding: 12px 16px;
+          background: #eff6ff; border-left: 4px solid #3b82f6;
+          color: #1e3a8a; border-radius: 0 6px 6px 0;
+        }}
+        .footer {{
+          text-align: center; padding: 14px 20px;
+          background: #f8fafc; color: #94a3b8; font-size: 12px;
+          border-top: 1px solid #e2e8f0;
+        }}
+      </style>
+    </head>
+    <body>
+      <div class="card">
+        <div class="header">
+          <h1>🏃‍♂️ {subject}</h1>
+          <p>Garmin Connect 数据自动同步 · Gemini AI 教练周度复盘</p>
+        </div>
+        <div class="content">
+          {body_html}
+        </div>
+        <div class="footer">
+          由 GitHub Actions 自动生成并发送 · 保持节奏，科学恢复
+        </div>
+      </div>
+    </body>
+    </html>
+    """
+
+    msg = MIMEText(html_template, "html", "utf-8")
     msg["From"] = SMTP_USER
     msg["To"] = EMAIL_TO
     msg["Subject"] = Header(subject, "utf-8")
@@ -145,7 +237,7 @@ def send_email(subject: str, content: str):
     with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT) as server:
         server.login(SMTP_USER, SMTP_PASS)
         server.sendmail(SMTP_USER, [EMAIL_TO], msg.as_string())
-    print("邮件推送成功")
+    print("HTML 邮件推送成功")
 
 
 if __name__ == "__main__":
