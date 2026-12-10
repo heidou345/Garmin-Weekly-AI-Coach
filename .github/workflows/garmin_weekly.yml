@@ -16,10 +16,10 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install garminconnect google-genai requests
+        run: pip install --upgrade garminconnect curl_cffi google-genai requests
 
       - name: Run AI Coach
         env:
