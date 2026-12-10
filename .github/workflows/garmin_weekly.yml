@@ -18,8 +18,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install --upgrade garminconnect curl_cffi google-genai requests
+     - name: Install dependencies
+        run: pip install --upgrade garminconnect curl_cffi google-genai requests markdown
 
       - name: Run AI Coach
         env:
