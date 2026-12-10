@@ -112,7 +112,7 @@ def analyze_with_gemini(data: dict) -> str:
 3. **下周前 3 天训练与恢复建议**：给出具体的强度安排与注意事项。
 """
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
     )
     return response.text
