@@ -25,7 +25,7 @@ SMTP_PASS = os.getenv("SMTP_PASS")              # 邮箱授权码（非登录密
 EMAIL_TO = os.getenv("EMAIL_TO") or SMTP_USER    # 收件邮箱，默认发给自己
 
 IS_CN = True
-DAYS_TO_FETCH = 7
+DAYS_TO_FETCH = 14
 TOKEN_DIR = Path("~/.garminconnect").expanduser()
 OUTPUT_FILE = "garmin_summary.json"
 # ============================================
@@ -40,23 +40,53 @@ def init_garmin() -> Garmin:
     return client
 
 
-def fetch_garmin_data(client: Garmin, days: int = 7) -> dict:
-    today = date.today()
-    start_date = today - timedelta(days=days - 1)
+def _avg(values: list) -> float | None:
+    valid = [v for v in values if v is not None]
+    return round(sum(valid) / len(valid), 1) if valid else None
 
-    # 1. 运动记录（新增步频、单次负荷、卡路里）
+
+def _summarize_week(activities: list, daily_health: list) -> dict:
+    """用 Python 精确计算单周核心指标，避免 AI 算错均值和总和"""
+    run_acts = [a for a in activities if "run" in (a.get("type") or "").lower()]
+    strength_acts = [a for a in activities if "strength" in (a.get("type") or "").lower()]
+
+    return {
+        "running_distance_km": round(sum(a.get("distance_km") or 0 for a in run_acts), 2),
+        "running_count": len(run_acts),
+        "strength_count": len(strength_acts),
+        "total_training_load": round(sum(a.get("training_load") or 0 for a in activities), 1),
+        "avg_sleep_hours": _avg([d.get("sleep_hours") for d in daily_health if (d.get("sleep_hours") or 0) > 0]),
+        "avg_sleep_score": _avg([d.get("sleep_score") for d in daily_health]),
+        "avg_deep_sleep_min": _avg([d.get("deep_sleep_min") for d in daily_health if (d.get("deep_sleep_min") or 0) > 0]),
+        "avg_rem_sleep_min": _avg([d.get("rem_sleep_min") for d in daily_health if (d.get("rem_sleep_min") or 0) > 0]),
+        "avg_resting_hr": _avg([d.get("resting_hr") for d in daily_health]),
+        "avg_hrv": _avg([d.get("hrv_last_night_avg") for d in daily_health]),
+    }
+
+
+def fetch_garmin_data(client: Garmin, days: int = 14) -> dict:
+    today = date.today()
+    # 固定按最近 14 天拆分为“上周（前7天）”与“本周（近7天）”
+    this_week_start = today - timedelta(days=6)
+    last_week_start = today - timedelta(days=13)
+    last_week_end = today - timedelta(days=7)
+
+    # 1. 拉取最近 14 天运动记录并按周拆分
     raw_activities = client.get_activities_by_date(
-        start_date.isoformat(), today.isoformat()
+        last_week_start.isoformat(), today.isoformat()
     )
-    activities = []
+    this_week_acts, last_week_acts = [], []
+    this_week_start_str = this_week_start.isoformat()
+
     for act in raw_activities:
         avg_speed = act.get("averageSpeed") or 0
         pace_str = (
             f"{int(1000 / avg_speed // 60)}'{int(1000 / avg_speed % 60):02d}\"/km"
             if avg_speed > 0 else "N/A"
         )
-        activities.append({
-            "date": act.get("startTimeLocal", "")[:10],
+        act_date = act.get("startTimeLocal", "")[:10]
+        record = {
+            "date": act_date,
             "name": act.get("activityName"),
             "type": act.get("activityType", {}).get("typeKey"),
             "distance_km": round((act.get("distance") or 0) / 1000, 2),
@@ -69,12 +99,17 @@ def fetch_garmin_data(client: Garmin, days: int = 7) -> dict:
             "training_load": act.get("activityTrainingLoad"),
             "aerobic_te": act.get("aerobicTrainingEffect"),
             "anaerobic_te": act.get("anaerobicTrainingEffect"),
-        })
+        }
+        if act_date >= this_week_start_str:
+            this_week_acts.append(record)
+        else:
+            last_week_acts.append(record)
 
-    # 2. 每日全面健康与睡眠结构
-    daily_health = []
-    for i in range(days):
-        d = (start_date + timedelta(days=i)).isoformat()
+    # 2. 拉取最近 14 天健康与睡眠数据并按周拆分
+    this_week_health, last_week_health = [], []
+    for i in range(14):
+        current_date = last_week_start + timedelta(days=i)
+        d = current_date.isoformat()
         day_record = {"date": d}
 
         try:
@@ -120,7 +155,6 @@ def fetch_garmin_data(client: Garmin, days: int = 7) -> dict:
         try:
             readiness = client.get_training_readiness(d)
             if isinstance(readiness, list) and readiness:
-                # 优先取早起重置后的晨间准备度
                 morning = next(
                     (r for r in readiness if r.get("inputContext") == "AFTER_WAKEUP_RESET"),
                     readiness[0],
@@ -133,9 +167,12 @@ def fetch_garmin_data(client: Garmin, days: int = 7) -> dict:
         except Exception as e:
             print(f"跳过 {d} 训练准备度: {e}")
 
-        daily_health.append(day_record)
+        if current_date >= this_week_start:
+            this_week_health.append(day_record)
+        else:
+            last_week_health.append(day_record)
 
-    # 3. 当前训练状态与 VO2 Max（取最新一天即可）
+    # 3. 当前训练状态与 VO2 Max
     training_status = {}
     try:
         ts = client.get_training_status(today.isoformat()) or {}
@@ -155,10 +192,21 @@ def fetch_garmin_data(client: Garmin, days: int = 7) -> dict:
         print(f"跳过训练状态数据: {e}")
 
     return {
-        "period": f"{start_date.isoformat()} ~ {today.isoformat()}",
+        "period": f"{this_week_start.isoformat()} ~ {today.isoformat()}",
+        "last_week_period": f"{last_week_start.isoformat()} ~ {last_week_end.isoformat()}",
         "training_status": training_status,
-        "activities": activities,
-        "daily_health": daily_health,
+        "weekly_comparison": {
+            "last_week": _summarize_week(last_week_acts, last_week_health),
+            "this_week": _summarize_week(this_week_acts, this_week_health),
+        },
+        "this_week_detail": {
+            "activities": this_week_acts,
+            "daily_health": this_week_health,
+        },
+        "last_week_detail": {
+            "activities": last_week_acts,
+            "daily_health": last_week_health,
+        },
     }
 
 
@@ -181,17 +229,17 @@ def analyze_with_gemini(data: dict) -> str:
   - **周六**：完全休息日
   - **周日**：上午速度训练；晚上腿部力量训练
 
-### 最近 {DAYS_TO_FETCH} 天佳明全面数据（JSON）
+### 最近 14 天佳明数据（已拆分为上周与本周，JSON）
 {json.dumps(data, ensure_ascii=False, indent=2)}
 
 请用 Markdown 输出一份结构清晰、直接可执行的中文周报，包含以下 4 个部分：
-1. **本周核心数据看板**：用一张 Markdown 表格汇总总跑量、跑步/力量次数、VO2 Max、急慢性负荷比（ACWR）、平均睡眠时长与睡眠分数、平均深睡/REM 时长、平均静息心率与 HRV 状态。
-2. **跑步与力量负荷评估**：分析有氧/无氧刺激、步频与配速心率匹配度、训练状态（负荷比）；重点评估“周日上午速度跑 + 晚上练腿”带来的下肢压力，以及周一、周五“上午跑 + 晚上上肢力量”的体能分配。
-3. **睡眠结构与身体恢复深度诊断**：结合**深睡与 REM 占比、睡眠分数、夜间身体电量充电量、HRV、静息心率和训练准备程度**，具体指出哪几天恢复不佳、原因是什么（如高强度训练日后的入睡/深睡不足或压力偏高），并给出可落地的睡眠改善建议。
+1. **本周 vs 上周环比数据看板**：直接使用 `weekly_comparison` 中的汇总数值，输出一张 4 列 Markdown 表格（`指标 | 上周 | 本周 | 环比变化`），必须包含：总跑量（km）、跑步/力量次数、周总训练负荷、平均睡眠时长与睡眠分数、平均深睡/REM 时长、平均静息心率、平均 HRV；表格下方用 1 行补充当前 VO2 Max 与急慢性负荷比（ACWR）。
+2. **双周负荷趋势与训练评估**：结合两周的跑量增减幅度（检查是否超过 10%-15% 的安全增幅）、配速心率匹配度、步频与 ACWR 状态，评估训练刺激是否合理；重点分析本周“周日上午速度跑 + 晚上练腿”带来的下肢压力。
+3. **睡眠与身体恢复趋势诊断**：对比两周的**睡眠分数、深睡/REM 时长、静息心率和 HRV 走势**（如静息心率抬升或 HRV 持续走低则明确给出疲劳预警），指出本周恢复最差的 1-2 天及原因，并给出具体改善动作。
 4. **本周前 3 天执行建议（严格对应周一至周三）**：
-   - **周一（10点后跑步 + 晚上练背）**：结合昨夜睡眠、HRV 和最新训练准备度，给出今日跑步的建议配速/跑量及晚上练背的注意事项。
+   - **周一（10点后跑步 + 晚上练背）**：结合双周疲劳趋势与昨夜睡眠/HRV/训练准备度，给出今日跑步配速、跑量及晚上练背的强度建议。
    - **周二（晚上练胸）**：给出力量强度控制与下肢主动恢复建议。
-   - **周三（上午或下午长距离）**：给出具体距离、目标配速区间与补给提醒。
+   - **周三（上午或下午长距离）**：结合两周跑量走势，给出具体距离、目标配速区间与补给提醒。
 """
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
