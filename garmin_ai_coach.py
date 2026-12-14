@@ -44,6 +44,7 @@ def fetch_garmin_data(client: Garmin, days: int = 7) -> dict:
     today = date.today()
     start_date = today - timedelta(days=days - 1)
 
+    # 1. 运动记录（新增步频、单次负荷、卡路里）
     raw_activities = client.get_activities_by_date(
         start_date.isoformat(), today.isoformat()
     )
@@ -63,35 +64,99 @@ def fetch_garmin_data(client: Garmin, days: int = 7) -> dict:
             "avg_pace": pace_str,
             "avg_hr": act.get("averageHR"),
             "max_hr": act.get("maxHR"),
+            "avg_cadence": act.get("averageRunningCadenceInStepsPerMinute"),
+            "calories": act.get("calories"),
+            "training_load": act.get("activityTrainingLoad"),
             "aerobic_te": act.get("aerobicTrainingEffect"),
             "anaerobic_te": act.get("anaerobicTrainingEffect"),
         })
 
+    # 2. 每日全面健康与睡眠结构
     daily_health = []
     for i in range(days):
         d = (start_date + timedelta(days=i)).isoformat()
+        day_record = {"date": d}
+
         try:
             stats = client.get_stats(d) or {}
-            hrv = client.get_hrv_data(d) or {}
-            sleep = client.get_sleep_data(d) or {}
-            sleep_sec = (
-                sleep.get("dailySleepDTO", {}).get("sleepTimeSeconds") or 0
-            )
-            daily_health.append({
-                "date": d,
+            day_record.update({
+                "steps": stats.get("totalSteps"),
                 "resting_hr": stats.get("restingHeartRate"),
                 "avg_stress": stats.get("averageStressLevel"),
                 "body_battery_high": stats.get("bodyBatteryHighestValue"),
                 "body_battery_low": stats.get("bodyBatteryLowestValue"),
-                "sleep_hours": round(sleep_sec / 3600, 2),
-                "hrv_last_night_avg": hrv.get("hrvSummary", {}).get("lastNightAvg"),
-                "hrv_status": hrv.get("hrvSummary", {}).get("status"),
+                "body_battery_charged": stats.get("bodyBatteryChargedValue"),
+                "body_battery_drained": stats.get("bodyBatteryDrainedValue"),
             })
         except Exception as e:
-            print(f"跳过 {d} 的部分健康数据: {e}")
+            print(f"跳过 {d} 基础健康数据: {e}")
+
+        try:
+            sleep = client.get_sleep_data(d) or {}
+            dto = sleep.get("dailySleepDTO") or {}
+            overall_score = (dto.get("sleepScores") or {}).get("overall") or {}
+            day_record.update({
+                "sleep_hours": round((dto.get("sleepTimeSeconds") or 0) / 3600, 2),
+                "deep_sleep_min": round((dto.get("deepSleepSeconds") or 0) / 60),
+                "rem_sleep_min": round((dto.get("remSleepSeconds") or 0) / 60),
+                "light_sleep_min": round((dto.get("lightSleepSeconds") or 0) / 60),
+                "awake_min": round((dto.get("awakeSleepSeconds") or 0) / 60),
+                "sleep_score": overall_score.get("value"),
+                "sleep_quality": overall_score.get("qualifierKey"),
+            })
+        except Exception as e:
+            print(f"跳过 {d} 睡眠数据: {e}")
+
+        try:
+            hrv = client.get_hrv_data(d) or {}
+            hrv_summary = hrv.get("hrvSummary") or {}
+            day_record.update({
+                "hrv_last_night_avg": hrv_summary.get("lastNightAvg"),
+                "hrv_status": hrv_summary.get("status"),
+            })
+        except Exception as e:
+            print(f"跳过 {d} HRV 数据: {e}")
+
+        try:
+            readiness = client.get_training_readiness(d)
+            if isinstance(readiness, list) and readiness:
+                # 优先取早起重置后的晨间准备度
+                morning = next(
+                    (r for r in readiness if r.get("inputContext") == "AFTER_WAKEUP_RESET"),
+                    readiness[0],
+                )
+                day_record.update({
+                    "training_readiness_score": morning.get("score"),
+                    "training_readiness_level": morning.get("level"),
+                    "recovery_time_hours": round((morning.get("recoveryTime") or 0) / 60, 1),
+                })
+        except Exception as e:
+            print(f"跳过 {d} 训练准备度: {e}")
+
+        daily_health.append(day_record)
+
+    # 3. 当前训练状态与 VO2 Max（取最新一天即可）
+    training_status = {}
+    try:
+        ts = client.get_training_status(today.isoformat()) or {}
+        vo2 = ((ts.get("mostRecentVO2Max") or {}).get("generic") or {})
+        latest_map = ((ts.get("mostRecentTrainingStatus") or {}).get("latestTrainingStatusData") or {})
+        latest_ts = next(iter(latest_map.values()), {}) if isinstance(latest_map, dict) else {}
+        acute_dto = latest_ts.get("acuteTrainingLoadDTO") or {}
+        training_status = {
+            "vo2_max": vo2.get("vo2MaxPreciseValue") or vo2.get("vo2MaxValue"),
+            "status_phrase": latest_ts.get("trainingStatusFeedbackPhrase"),
+            "acute_load": acute_dto.get("dailyTrainingLoadAcute"),
+            "chronic_load": acute_dto.get("dailyTrainingLoadChronic"),
+            "acwr_ratio": acute_dto.get("dailyAcuteChronicWorkloadRatio"),
+            "acwr_status": acute_dto.get("acwrStatus"),
+        }
+    except Exception as e:
+        print(f"跳过训练状态数据: {e}")
 
     return {
         "period": f"{start_date.isoformat()} ~ {today.isoformat()}",
+        "training_status": training_status,
         "activities": activities,
         "daily_health": daily_health,
     }
@@ -103,7 +168,7 @@ def analyze_with_gemini(data: dict) -> str:
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = f"""
-你是一名专精“耐力跑 + 力量训练（并发训练）”的体能教练。
+你是一名专精“耐力跑 + 力量训练（并发训练）”的体能与恢复教练。
 
 ### 运动员画像与固定周课表（硬性约束）
 - **基础数据**：身高 172cm、体重 57kg，具备半马 1:37 完赛能力。
@@ -116,16 +181,16 @@ def analyze_with_gemini(data: dict) -> str:
   - **周六**：完全休息日
   - **周日**：上午速度训练；晚上腿部力量训练
 
-### 最近 {DAYS_TO_FETCH} 天佳明数据（JSON）
+### 最近 {DAYS_TO_FETCH} 天佳明全面数据（JSON）
 {json.dumps(data, ensure_ascii=False, indent=2)}
 
 请用 Markdown 输出一份结构清晰、直接可执行的中文周报，包含以下 4 个部分：
-1. **本周核心数据看板**：用一张简洁的 Markdown 表格汇总总跑量、跑步次数、力量次数、平均静息心率、平均睡眠时长和 HRV 趋势。
-2. **跑步与力量负荷评估**：分析有氧/无氧刺激分布、配速与心率匹配度；重点评估“周日上午速度跑 + 晚上练腿”后的下肢疲劳，以及周一、周五“上午跑 + 晚上上肢力量”的体能消耗。
-3. **身体恢复状态评估**：结合静息心率、HRV、睡眠和身体电量，判断周六休息日后的恢复是否充分，是否存在疲劳累积。
-4. **下周前 3 天执行建议（严格对应周一至周三）**：
-   - **周一（10点后跑步 + 晚上练背）**：结合周日速度+练腿后的恢复情况，给出周一跑步的建议配速/跑量（如轻松恢复跑或有氧跑）及晚上练背的注意事项。
-   - **周二（晚上练胸）**：给出力量强度或下肢主动恢复建议。
+1. **本周核心数据看板**：用一张 Markdown 表格汇总总跑量、跑步/力量次数、VO2 Max、急慢性负荷比（ACWR）、平均睡眠时长与睡眠分数、平均深睡/REM 时长、平均静息心率与 HRV 状态。
+2. **跑步与力量负荷评估**：分析有氧/无氧刺激、步频与配速心率匹配度、训练状态（负荷比）；重点评估“周日上午速度跑 + 晚上练腿”带来的下肢压力，以及周一、周五“上午跑 + 晚上上肢力量”的体能分配。
+3. **睡眠结构与身体恢复深度诊断**：结合**深睡与 REM 占比、睡眠分数、夜间身体电量充电量、HRV、静息心率和训练准备程度**，具体指出哪几天恢复不佳、原因是什么（如高强度训练日后的入睡/深睡不足或压力偏高），并给出可落地的睡眠改善建议。
+4. **本周前 3 天执行建议（严格对应周一至周三）**：
+   - **周一（10点后跑步 + 晚上练背）**：结合昨夜睡眠、HRV 和最新训练准备度，给出今日跑步的建议配速/跑量及晚上练背的注意事项。
+   - **周二（晚上练胸）**：给出力量强度控制与下肢主动恢复建议。
    - **周三（上午或下午长距离）**：给出具体距离、目标配速区间与补给提醒。
 """
     response = client.models.generate_content(
