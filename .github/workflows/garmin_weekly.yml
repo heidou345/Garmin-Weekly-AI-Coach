@@ -2,8 +2,8 @@ name: Garmin Weekly AI Coach
 
 on:
   schedule:
-    # UTC 时间每周日 13:00 = 北京时间每周日 21:00
-    - cron: "0 13 * * 0"
+    # UTC 时间每周一 01:00 = 北京时间每周一 09:00
+    - cron: "0 1 * * 1"
   workflow_dispatch:
 
 jobs:
